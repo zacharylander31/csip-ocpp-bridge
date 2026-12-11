@@ -21,8 +21,15 @@
 // from the default, so we couldn't do the fail-safe. This one has the
 // schedules, which tell us whether a control is active.
 //
-// The default: ODE doesn't publish the default control on its own, so we
-// learn it. Whenever no control is anywhere near active and the limit has
+// Newer ODE (main since Dec 2026, PR #148, asked for in issue #146) also sends
+//   "connected": true,                 // false: ODE can't reach the network
+//   "defaultLimits": { "source": "defaultDerControl", "opModImpLimW": 0, ... }
+// `defaultLimits` is the default before ramping, sent even during a control;
+// null when ODE has no default at all (none from the network, no fixedDefault).
+// When it's there we use it as the default and skip the learning below.
+//
+// The default with older ODE (v0.20.0 and before): not published on its own,
+// so we learn it. Whenever no control is anywhere near active and the limit has
 // held still for a few seconds, the limit ODE sends *is* the default (or
 // ODE's fixedDefault), so we remember it. "Held still" because ODE ramps
 // between limits (setGradW x the inverter's nameplate W per second, or over
@@ -33,6 +40,12 @@
 // Fail-safe: the bridge does it, as for CsipClient. We set lastUpdatedAt on
 // every valid message; if none arrives for commsLostAfterMs (ODE crashed,
 // broker down, network cable), the bridge applies defaultImportLimit().
+//
+// ODE losing the NETWORK is different: ODE keeps publishing its cached
+// schedule, which is what ODE was certified doing. So by default we only log
+// it. With networkLostAfterMs set, `connected: false` for that long also makes
+// the bridge apply the default (upstreamLost()). Which is right depends on the
+// network's comms-loss rule, which we haven't checked yet.
 //
 // Validation: every message is checked before it's used. A bad one is
 // logged and dropped: it changes nothing and doesn't count as "alive".
@@ -51,6 +64,9 @@ export interface OdeMqttSourceOptions {
     // Used as the default if ODE never showed us one. Omit: no default, so the
     // bridge removes caps on comms loss (same as CsipClient without a default).
     fallbackImportLimitW?: number;
+    // ODE says it can't reach the network for this long -> apply the default.
+    // Omit: only log it, and keep following ODE (see the top of this file).
+    networkLostAfterMs?: number;
     log?: (msg: string) => void;
 }
 
@@ -58,6 +74,11 @@ export interface OdeMqttSourceOptions {
 export interface OdeCsipAusMessage {
     importLimitW: number | undefined; // undefined = no import limit
     importControls: { mRID: string; start: number; end: number }[]; // ms since epoch, end exclusive
+    // Newer ODE only; undefined = older ODE that doesn't send the field.
+    connected: boolean | undefined;
+    // Newer ODE only. 'absent' = older ODE; null = ODE has no default;
+    // { importLimitW: undefined } = the default has no import limit.
+    defaultLimit: 'absent' | null | { importLimitW: number | undefined };
 }
 
 const DEFAULT_COMMS_LOST_AFTER_MS = 10_000;
@@ -86,6 +107,10 @@ export class OdeMqttSource implements LimitSource {
     private lastError?: string; // ditto, so retries don't repeat the same error
     private latest?: ActiveLimit; // from the last valid message
     private learnedDefault?: { importLimitW: number | undefined };
+    // From ODE's defaultLimits, when it sends them (null = ODE has no default).
+    private odeDefault?: { importLimitW: number | undefined } | null;
+    // When ODE first said connected: false (undefined = connected, or older ODE).
+    private networkLostSince?: number;
     // The limit we may learn as the default once it has held for DEFAULT_STABLE_MS.
     private defaultCandidate?: { importLimitW: number | undefined; since: number };
     private lastBadLogAt = 0;
@@ -167,8 +192,23 @@ export class OdeMqttSource implements LimitSource {
     }
 
     defaultImportLimit(): ActiveLimit {
-        const w = this.learnedDefault ? this.learnedDefault.importLimitW : this.opts.fallbackImportLimitW;
+        // ODE's own answer first, then what we learnt, then our config.
+        // (odeDefault null = ODE has no default: `??` falls through to config.)
+        const known = this.odeDefault ?? this.learnedDefault;
+        const w = known ? known.importLimitW : this.opts.fallbackImportLimitW;
         return w === undefined ? { importLimitW: undefined, source: 'none' } : { importLimitW: w, source: 'default' };
+    }
+
+    /**
+     * Why the bridge should apply the default even though messages still
+     * arrive: ODE has said it can't reach the network for networkLostAfterMs.
+     * Undefined = no reason (or the rule is off).
+     */
+    upstreamLost(now = Date.now()): string | undefined {
+        const limit = this.opts.networkLostAfterMs;
+        if (limit === undefined || this.networkLostSince === undefined) return undefined;
+        const lostMs = now - this.networkLostSince;
+        return lostMs > limit ? `ODE has not reached the network for ${Math.round(lostMs / 1000)} s` : undefined;
     }
 
     // Public so a test can feed it messages without a broker.
@@ -195,6 +235,24 @@ export class OdeMqttSource implements LimitSource {
               ? { importLimitW: undefined, source: 'none' }
               : { importLimitW: msg.importLimitW, source: 'default' };
 
+        this.noteConnected(msg.connected, now);
+        this.lastUpdatedAt = now;
+
+        if (msg.defaultLimit !== 'absent') {
+            // ODE told us the default: no need to learn it.
+            const was = this.odeDefault;
+            const told = msg.defaultLimit;
+            const changed = was === undefined || (was === null) !== (told === null) || was?.importLimitW !== told?.importLimitW;
+            if (changed) {
+                this.log(told === null
+                    ? 'ODE has no default control'
+                    : `default import limit is ${told.importLimitW === undefined ? 'none' : `${told.importLimitW} W`} (from ODE)`);
+            }
+            this.odeDefault = told;
+            return;
+        }
+
+        // Older ODE: learn the default from the limit itself.
         const nearControl = msg.importControls.some(
             (c) => c.start - DEFAULT_LEARN_MARGIN_MS <= now && now < c.end + DEFAULT_LEARN_MARGIN_MS,
         );
@@ -209,7 +267,19 @@ export class OdeMqttSource implements LimitSource {
             }
             this.learnedDefault = { importLimitW: msg.importLimitW };
         }
-        this.lastUpdatedAt = now;
+    }
+
+    // Log the moment ODE loses or regains the network, and remember since when.
+    private noteConnected(connected: boolean | undefined, now: number): void {
+        if (connected === false && this.networkLostSince === undefined) {
+            this.networkLostSince = now;
+            this.log(this.opts.networkLostAfterMs === undefined
+                ? 'ODE says it has lost the network; still following its cached schedule'
+                : `ODE says it has lost the network; applying the default if not back within ${this.opts.networkLostAfterMs / 1000} s`);
+        } else if (connected !== false && this.networkLostSince !== undefined) {
+            this.networkLostSince = undefined;
+            this.log('ODE has reached the network again');
+        }
     }
 }
 
@@ -250,7 +320,26 @@ export function parseOdeCsipAusMessage(text: string): OdeCsipAusMessage {
         return { mRID: s.mRID, start, end };
     });
 
-    return { importLimitW: w, importControls };
+    const connected = msg.connected;
+    if (connected !== undefined && typeof connected !== 'boolean') {
+        throw new Error(`connected must be true or false, got ${JSON.stringify(connected)}`);
+    }
+
+    // Absent: older ODE. null: ODE has no default. Object: its import field
+    // may be missing (the default has no import limit), like limit above.
+    let defaultLimit: OdeCsipAusMessage['defaultLimit'] = 'absent';
+    if (msg.defaultLimits === null) {
+        defaultLimit = null;
+    } else if (msg.defaultLimits !== undefined) {
+        if (!isObject(msg.defaultLimits)) throw new Error('defaultLimits must be an object or null');
+        const d = msg.defaultLimits.opModImpLimW;
+        if (d !== undefined && !(typeof d === 'number' && Number.isFinite(d) && d >= 0)) {
+            throw new Error(`defaultLimits.opModImpLimW must be a number >= 0 (W), got ${JSON.stringify(d)}`);
+        }
+        defaultLimit = { importLimitW: d };
+    }
+
+    return { importLimitW: w, importControls, connected, defaultLimit };
 }
 
 function isObject(x: unknown): x is Record<string, unknown> {

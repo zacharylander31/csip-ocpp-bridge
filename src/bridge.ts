@@ -25,6 +25,8 @@
 // last good data (CSIP-AUS default controls exist for exactly this). When good
 // data arrives again, the schedule is back in charge. If the source never gave
 // a default, there is nothing to fall back to and the caps are removed.
+// A source can also say its own upstream is gone (upstreamLost(): ODE can't
+// reach the network); that applies the default the same way.
 // TODO: check each network's rule for how long "lost" is before relying on this.
 //
 // The rest of the site: CSIP-AUS opModImpLimW limits the whole site's import,
@@ -198,12 +200,17 @@ export class Bridge {
 
     private async applyCurrentLimit(): Promise<void> {
         // lastUpdatedAt 0 (never) counts as comms lost.
-        const commsLost = Date.now() - this.source.lastUpdatedAt > this.commsLostAfterMs;
+        const now = Date.now();
+        const silent = now - this.source.lastUpdatedAt > this.commsLostAfterMs;
+        const upstream = silent ? undefined : this.source.upstreamLost?.(now);
+        const commsLost = silent || upstream !== undefined;
         if (commsLost !== this.commsLost) {
             this.commsLost = commsLost;
-            this.log(commsLost
-                ? `COMMS LOST: no good data for over ${this.commsLostAfterMs / 1000} s, applying the default control`
-                : 'comms restored, following the schedule again');
+            this.log(!commsLost
+                ? 'comms restored, following the schedule again'
+                : silent
+                  ? `COMMS LOST: no good data for over ${this.commsLostAfterMs / 1000} s, applying the default control`
+                  : `COMMS LOST: ${upstream}, applying the default control`);
         }
         const limit = commsLost ? this.source.defaultImportLimit() : this.source.activeImportLimit();
 

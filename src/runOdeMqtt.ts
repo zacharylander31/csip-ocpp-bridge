@@ -12,7 +12,15 @@
 //  ~25  comms lost (5 s without a valid message) -> fail-safe default, 2500 W each
 //   28  broker back up; 29 valid messages again  -> 1500 W each (control still on)
 //   40  control ends                          -> 2500 W each
-// Then, without a broker: a value seen while ODE ramps isn't learnt as the default.
+// Newer ODE from here (sends "connected" and "defaultLimits"; its default is
+// now 4 kW, so using it, not the learnt 5 kW, shows in the shares):
+//   44  control LATE-PEAK 3 kW until 58       -> 1500 W each
+//   46  ODE loses the network (connected: false), keeps sending its schedule
+//  ~49  lost for networkLostAfterMs (3 s)     -> fail-safe, ODE's default 4 kW: 2000 W each
+//   52  ODE reaches the network again         -> 1500 W each
+//   58  control ends                          -> 2000 W each (ODE's default)
+// Then, without a broker: a value seen while ODE ramps isn't learnt as the
+// default, and checks of the newer fields.
 // Exits non-zero on failure.
 import net from 'node:net';
 import { Aedes } from 'aedes';
@@ -30,12 +38,19 @@ const TOPIC = 'limits'; // ODE's publish.mqtt.topic; the csipAus data goes to li
 
 const CONTROL = { mRID: 'EVENING-PEAK', fromSec: 14, toSec: 40, importLimitW: 3000 };
 const DEFAULT_IMPORT_W = 5000;
+// Newer ODE phase.
+const NEW_ODE_FROM_SEC = 44;
+const CONTROL_2 = { mRID: 'LATE-PEAK', fromSec: 44, toSec: 58, importLimitW: 3000 };
+const NEW_DEFAULT_IMPORT_W = 4000;
+const NETWORK_LOST_FROM_SEC = 46;
+const NETWORK_BACK_AT_SEC = 52;
+const NETWORK_LOST_AFTER_MS = 3000;
 const BAD_MIXED_IN_FROM_SEC = 16;
 const VALID_STOPS_AT_SEC = 20;
 const BROKER_DOWN_AT_SEC = 24;
 const BROKER_UP_AT_SEC = 28;
 const VALID_RESUMES_AT_SEC = 29;
-const END_AT_SEC = 46;
+const END_AT_SEC = 62;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -66,10 +81,14 @@ class Broker {
 // What real ODE would publish at `atMs` (see odeMqttSource.ts and
 // plans/notes/tab-a.md for the format).
 function odeMessages(atMs: number, t0: number): { main: string; csipAus: string } {
-    const start = t0 + CONTROL.fromSec * 1000;
-    const end = t0 + CONTROL.toSec * 1000;
+    const sec = (atMs - t0) / 1000;
+    const newer = sec >= NEW_ODE_FROM_SEC;
+    const control = newer ? CONTROL_2 : CONTROL;
+    const defaultW = newer ? NEW_DEFAULT_IMPORT_W : DEFAULT_IMPORT_W;
+    const start = t0 + control.fromSec * 1000;
+    const end = t0 + control.toSec * 1000;
     const active = start <= atMs && atMs < end;
-    const importW = active ? CONTROL.importLimitW : DEFAULT_IMPORT_W;
+    const importW = active ? control.importLimitW : defaultW;
     const iso = (ms: number) => new Date(ms).toISOString();
     // ODE lists active and upcoming controls; finished ones drop off.
     const importSchedules = atMs < end
@@ -78,8 +97,8 @@ function odeMessages(atMs: number, t0: number): { main: string; csipAus: string 
             endExclusive: iso(end),
             effectiveStartInclusive: iso(start),
             effectiveEndExclusive: iso(end),
-            mRID: CONTROL.mRID,
-            derControlBase: { opModImpLimW: { value: CONTROL.importLimitW / 1000, multiplier: 3 } },
+            mRID: control.mRID,
+            derControlBase: { opModImpLimW: { value: control.importLimitW / 1000, multiplier: 3 } },
             responseRequired: '03',
             replyToHref: '/rsps',
         }]
@@ -92,6 +111,11 @@ function odeMessages(atMs: number, t0: number): { main: string; csipAus: string 
             opModImpLimW: { value: importW, source: 'csipAus' },
         }),
         csipAus: JSON.stringify({
+            // Newer ODE only (ODE PR #148).
+            ...(newer && {
+                connected: !(sec >= NETWORK_LOST_FROM_SEC && sec < NETWORK_BACK_AT_SEC),
+                defaultLimits: { source: 'defaultDerControl', opModExpLimW: 1500, opModImpLimW: defaultW },
+            }),
             limit: { source: 'csipAus', opModEnergize: true, opModConnect: true, opModExpLimW: 5000, opModImpLimW: importW },
             setGradW: 27,
             schedules: {
@@ -125,7 +149,12 @@ async function main() {
     await Promise.all(sims.map((s) => s.start()));
     const chargers = await chargersReady;
 
-    const source = new OdeMqttSource({ url: `mqtt://localhost:${MQTT_PORT}`, topic: TOPIC, commsLostAfterMs: 5000 });
+    const source = new OdeMqttSource({
+        url: `mqtt://localhost:${MQTT_PORT}`,
+        topic: TOPIC,
+        commsLostAfterMs: 5000,
+        networkLostAfterMs: NETWORK_LOST_AFTER_MS,
+    });
     source.start();
 
     // The fake ODE: one message a second, following the timeline.
@@ -177,8 +206,8 @@ async function main() {
     // ambiguous (one may be in flight) and skipped.
     console.log();
     const problems: string[] = [];
-    const wantShares = '2500,1500,2500,1500,2500';
-    const wantCommsLost = 'false,false,true,false,false';
+    const wantShares = '2500,1500,2500,1500,2500,1500,2000,1500,2000';
+    const wantCommsLost = 'false,false,true,false,false,false,true,false,false';
     for (const charger of chargers) {
         const r = charger.readings;
         const changes = bridge.changes.filter((c) => c.chargerId === charger.id);
@@ -209,6 +238,12 @@ async function main() {
         if (failSafe && failSafe.sentAt < lastValidBefore + source.commsLostAfterMs) {
             problems.push(`${charger.id}: fail-safe after ${(failSafe.sentAt - lastValidBefore) / 1000} s, before the ${source.commsLostAfterMs / 1000} s timeout`);
         }
+        // ...and the network-lost one not before networkLostAfterMs.
+        const netFailSafe = changes.filter((c) => c.commsLost)[1];
+        const netLostAt = t0 + NETWORK_LOST_FROM_SEC * 1000;
+        if (netFailSafe && netFailSafe.sentAt < netLostAt + NETWORK_LOST_AFTER_MS - 1000) {
+            problems.push(`${charger.id}: network-lost fail-safe after ${(netFailSafe.sentAt - netLostAt) / 1000} s, before the ${NETWORK_LOST_AFTER_MS / 1000} s timeout`);
+        }
     }
     console.log(`bad messages ignored: ${source.rejectedMessages}`);
     if (source.rejectedMessages === 0) problems.push('no bad messages were rejected (were any sent?)');
@@ -225,8 +260,47 @@ async function main() {
     console.log(`default after a 60 s ramp: ${learnt} W`);
     if (learnt !== DEFAULT_IMPORT_W) problems.push(`a value seen mid-ramp was learnt as the default: ${learnt} W`);
 
+    // Newer ODE fields, without a broker.
+    const T = t0;
+    const newer = (extra: object, controls: object[] = []) =>
+        JSON.stringify({ limit: { source: 'csipAus', opModImpLimW: 3000 }, schedules: { opModImpLimW: controls }, ...extra });
+    const midControl = [{ mRID: 'C', effectiveStartInclusive: new Date(T - 60_000).toISOString(), effectiveEndExclusive: new Date(T + 60_000).toISOString() }];
+    const fresh = (opts: object = {}) => new OdeMqttSource({ url: 'mqtt://unused', topic: TOPIC, log: () => {}, ...opts });
+
+    const started = fresh({ fallbackImportLimitW: 1500 });
+    started.onMessage(newer({ connected: true, defaultLimits: { source: 'defaultDerControl', opModImpLimW: 5000 } }, midControl), T);
+    const d1 = started.defaultImportLimit().importLimitW;
+    if (d1 !== 5000) problems.push(`started mid-control: default should be ODE's 5000 W at once, got ${d1}`);
+
+    const noDefault = fresh({ fallbackImportLimitW: 1500 });
+    noDefault.onMessage(newer({ connected: true, defaultLimits: null }), T);
+    const d2 = noDefault.defaultImportLimit().importLimitW;
+    if (d2 !== 1500) problems.push(`defaultLimits null: should use fallbackImportLimitW 1500, got ${d2}`);
+
+    const noImport = fresh({ fallbackImportLimitW: 1500 });
+    noImport.onMessage(newer({ connected: true, defaultLimits: { source: 'defaultDerControl', opModExpLimW: 1500 } }), T);
+    const d3 = noImport.defaultImportLimit();
+    if (d3.importLimitW !== undefined) problems.push(`default with no import limit: should be none, got ${d3.importLimitW}`);
+
+    const off = fresh();
+    off.onMessage(newer({ connected: false }), T);
+    if (off.upstreamLost(T + 3_600_000) !== undefined) problems.push('networkLostAfterMs unset: ODE losing the network must only be logged');
+
+    const net = fresh({ networkLostAfterMs: 30_000 });
+    net.onMessage(newer({ connected: false }), T);
+    net.onMessage(newer({ connected: false }), T + 20_000);
+    if (net.upstreamLost(T + 29_000) !== undefined) problems.push('network lost 29 s of 30: fail-safe too early');
+    if (net.upstreamLost(T + 31_000) === undefined) problems.push('network lost 31 s of 30: no fail-safe');
+    net.onMessage(newer({ connected: true }), T + 32_000);
+    if (net.upstreamLost(T + 33_000) !== undefined) problems.push('network back: fail-safe still on');
+
+    const strict = fresh();
+    for (const bad of [newer({ connected: 'yes' }), newer({ defaultLimits: 5000 }), newer({ defaultLimits: { opModImpLimW: -1 } })]) strict.onMessage(bad, T);
+    if (strict.rejectedMessages !== 3) problems.push(`bad connected/defaultLimits: ${strict.rejectedMessages} of 3 rejected`);
+    console.log('newer ODE fields checked (defaultLimits, connected)');
+
     console.log(problems.length === 0
-        ? 'RESULT: PASS - followed ODE, ignored bad messages, fell back to the default when ODE went silent, and recovered'
+        ? 'RESULT: PASS - followed ODE, ignored bad messages, fell back to the default when ODE went silent or lost the network, and recovered'
         : `RESULT: FAIL\n  ${problems.join('\n  ')}`);
     process.exit(problems.length === 0 ? 0 : 1);
 }

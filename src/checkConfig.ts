@@ -88,15 +88,28 @@ check(many.length >= 4, `all problems reported at once (${many.length}): ${many.
 
 // -- site meter --
 const meterOf = (m: object) => parseConfig({ ...minimal, siteMeter: { ...meter, ...m } }, 'test', {}).siteMeter;
-const meterDefaults = meterOf({});
+const restOf = (m: object) => { const r = meterOf(m); return r?.type === 'ode-rest' ? r : undefined; };
+const meterDefaults = restOf({});
 check(meterDefaults?.pollMs === 1000 && meterDefaults.silentAfterMs === 15_000 && meterDefaults.chargerIdleAfterMs === 15_000, 'site meter defaults: poll 1 s, silent 15 s, charger idle 15 s');
-check(meterOf({ url: 'http://localhost:3000/' })?.url === 'http://localhost:3000/', 'site meter URL with a trailing slash accepted');
+check(restOf({ url: 'http://localhost:3000/' })?.url === 'http://localhost:3000/', 'site meter URL with a trailing slash accepted');
+const mqttMeter = parseConfig({ ...minimal, siteMeter: { type: 'ode-mqtt' } }, 'test', {}).siteMeter;
+check(mqttMeter?.type === 'ode-mqtt' && mqttMeter.metersTopic === `${odeSource.topic}/meters` && mqttMeter.silentAfterMs === 15_000, 'ode-mqtt site meter: topic defaults to <topic>/meters');
+const mqttMeterTopic = parseConfig({ ...minimal, siteMeter: { type: 'ode-mqtt', metersTopic: 'x/m' } }, 'test', {}).siteMeter;
+check(mqttMeterTopic?.type === 'ode-mqtt' && mqttMeterTopic.metersTopic === 'x/m', 'ode-mqtt site meter: metersTopic can be set');
+check(hasError({ ...minimal, siteMeter: { type: 'ode-mqtt', url: 'http://x:3000' } }, 'siteMeter.url is not a known option'), 'ode-mqtt site meter rejects url');
+check(
+    hasError({ limitSource: { type: 'csip', url: 'http://localhost:8080' }, chargers: [{ id: 'CP1' }], siteMeter: { type: 'ode-mqtt' } }, 'limitSource.type must be "ode-mqtt" too'),
+    'ode-mqtt site meter needs an ode-mqtt limit source',
+);
+const netLost = parseConfig({ ...minimal, limitSource: { ...odeSource, networkLostAfterMs: 60_000 } }, 'test', {}).limitSource;
+check(netLost.type === 'ode-mqtt' && netLost.networkLostAfterMs === 60_000, 'limitSource.networkLostAfterMs accepted');
+check(hasError({ ...minimal, limitSource: { ...odeSource, networkLostAfterMs: -1 } }, 'networkLostAfterMs'), 'negative networkLostAfterMs rejected');
 check(example.siteMeter?.type === 'ode-rest', 'example: site meter from ODE');
 const noMeter = parseConfig({ limitSource: odeSource, chargers: [{ id: 'CP1' }] }, 'test', {});
 check(noMeter.siteMeter === undefined && noMeter.warnings.some((w) => w.includes('siteMeter is not set')), 'ode-mqtt without a site meter warns');
 check(!csip.warnings.some((w) => w.includes('siteMeter')), 'csip (mock server) without a site meter: no warning');
 const meterError = (m: object, fragment: string) => hasError({ ...minimal, siteMeter: { ...meter, ...m } }, fragment);
-check(meterError({ type: 'modbus' }, 'siteMeter.type must be "ode-rest"'), 'unknown site meter type rejected');
+check(meterError({ type: 'modbus' }, 'siteMeter.type must be'), 'unknown site meter type rejected');
 check(meterError({ url: 'open-dynamic-export:3000' }, "must be ODE's address"), 'site meter URL without http:// rejected');
 check(meterError({ url: 'http://ode:3000/api/coordinator/status' }, "must be ODE's address"), 'site meter URL with a path rejected');
 check(meterError({ pol: 1000 }, 'siteMeter.pol is not a known option'), 'site meter typo rejected');
