@@ -1,8 +1,11 @@
-// Site meter: what Open Dynamic Export's meter reads, from ODE's REST API.
+// Site meter: what Open Dynamic Export's meter reads. Two ways in:
+//  - OdeSiteMeter: ODE's REST API. Works with any ODE.
+//  - OdeMqttSiteMeter: ODE's `<topic>/meters` MQTT topic. Newer ODE only
+//    (main since Dec 2026, PR #148, asked for in issue #146).
 //
 // ODE already reads the site's meter to control solar export, and the
-// installer has set that meter up in ODE's config. ODE doesn't publish it over
-// MQTT (only limits), but GET /api/coordinator/status returns its latest sample:
+// installer has set that meter up in ODE's config. GET
+// /api/coordinator/status returns its latest sample:
 //
 //   { "running": true,
 //     "siteSample": { "date": "2026-11-02T01:00:00.000Z",
@@ -20,6 +23,9 @@
 // Exception: ODE's "mqtt" meter type stamps a new date on the last message it
 // got every time it's read, so if THAT meter dies we can't tell. ODE's
 // sunspec, sma and powerwall2 meters stamp the date when they read the meter.
+// Newer ODE keeps the time it received the reading on the meters topic, so
+// OdeMqttSiteMeter doesn't have this blind spot.
+import mqtt from 'mqtt';
 import { addReading, type Metered, type PowerReading } from './csms.js';
 
 export const ODE_STATUS_PATH = '/api/coordinator/status';
@@ -113,6 +119,89 @@ export class OdeSiteMeter implements Metered {
     }
 }
 
+export interface OdeMqttSiteMeterOptions {
+    url: string; // the broker (same as limitSource.url)
+    metersTopic: string; // ODE's publish.mqtt.meters; ODE's default is `<topic>/meters`
+    username?: string;
+    password?: string;
+    log?: (msg: string) => void;
+}
+
+/**
+ * The site meter from ODE's meters topic. ODE publishes a snapshot whenever
+ * its site meter OR its inverters give a new reading, so the same site sample
+ * can arrive many times: as with REST, it only counts when its `date` changes.
+ * Nothing arriving at all (ODE or broker down) needs no code here: no new
+ * readings, so Bridge's silentAfterMs gives the chargers 0 W.
+ */
+export class OdeMqttSiteMeter implements Metered {
+    readonly id = 'site';
+    readonly readings: PowerReading[] = [];
+    private client?: mqtt.MqttClient;
+    private log: (msg: string) => void;
+    private lastDateMs?: number;
+    private lastProblem?: string; // only used to log the moment it changes
+
+    constructor(private readonly opts: OdeMqttSiteMeterOptions) {
+        this.log = opts.log ?? ((m) => console.log(`[ODE-METER] ${m}`));
+    }
+
+    /** Connect and subscribe. Returns at once; mqtt.js keeps reconnecting by itself. */
+    start(): void {
+        if (this.client) return;
+        this.client = mqtt.connect(this.opts.url, {
+            username: this.opts.username,
+            password: this.opts.password,
+            reconnectPeriod: 1000,
+            connectTimeout: 5000,
+            resubscribe: false, // we subscribe on every 'connect' ourselves
+        });
+        // Connection errors are already logged by the limit source, which uses
+        // the same broker, so only subscribe problems are reported here.
+        this.client.on('connect', () => {
+            this.client!.subscribe(this.opts.metersTopic, (err) => {
+                if (err) this.report(`subscribe to ${this.opts.metersTopic} failed: ${err.message}`);
+            });
+        });
+        this.client.on('error', () => {});
+        this.client.on('message', (topic, payload) => {
+            if (topic === this.opts.metersTopic) this.onMessage(payload.toString('utf8'));
+        });
+    }
+
+    async stop(): Promise<void> {
+        const client = this.client;
+        this.client = undefined;
+        await client?.endAsync();
+    }
+
+    // Public so a test can feed it messages without a broker.
+    onMessage(text: string, now = Date.now()): void {
+        let sample: OdeSiteSample;
+        try {
+            sample = parseOdeMetersMessage(text);
+        } catch (err) {
+            this.report(`ignored message on ${this.opts.metersTopic}: ${(err as Error).message}`);
+            return;
+        }
+        if (this.lastProblem) this.log('reading the site meter from ODE again');
+        this.lastProblem = undefined;
+
+        // First sample: baseline only (it could be from a meter that died long
+        // ago). Same date as last time: nothing new was read.
+        const isNew = this.lastDateMs !== undefined && sample.dateMs !== this.lastDateMs;
+        this.lastDateMs = sample.dateMs;
+        // Stamped as a bit older than it is, for the same reason as REST (see
+        // SAMPLE_MAX_AGE_MS): it arrives just after ODE read the meter.
+        if (isNew) addReading(this.readings, { at: now - SAMPLE_MAX_AGE_MS, watts: sample.watts });
+    }
+
+    private report(problem: string): void {
+        if (problem !== this.lastProblem) this.log(problem);
+        this.lastProblem = problem;
+    }
+}
+
 export interface OdeSiteSample {
     dateMs: number;
     watts: number; // positive = importing, negative = exporting
@@ -132,15 +221,37 @@ export function parseOdeStatus(text: string): OdeSiteSample {
     }
     if (!isObject(status)) throw new Error('not a JSON object');
     if (status.running !== true) throw new Error("ODE's coordinator isn't running");
-    const sample = status.siteSample;
+    return parseSiteSample(status.siteSample, 'siteSample');
+}
+
+/**
+ * Same for ODE's `<topic>/meters` MQTT message (newer ODE):
+ *   { "site": { "date": "...", "realPower": { "net": 1200, ... }, ... } | null,
+ *     "solar": ..., "load": ... }
+ * We only use `site`: the chargers' draw is already in it, and Bridge works
+ * out the house from site minus chargers.
+ */
+export function parseOdeMetersMessage(text: string): OdeSiteSample {
+    let msg: unknown;
+    try {
+        msg = JSON.parse(text);
+    } catch {
+        throw new Error('not JSON');
+    }
+    if (!isObject(msg)) throw new Error('not a JSON object');
+    return parseSiteSample(msg.site, 'site');
+}
+
+// The site sample has the same shape in both places.
+function parseSiteSample(sample: unknown, name: string): OdeSiteSample {
     // null until ODE's first good meter read.
     if (sample === null) throw new Error('ODE has no site sample yet (is its meter connected?)');
-    if (!isObject(sample)) throw new Error('no "siteSample" object');
+    if (!isObject(sample)) throw new Error(`no "${name}" object`);
     const dateMs = typeof sample.date === 'string' ? Date.parse(sample.date) : NaN;
-    if (Number.isNaN(dateMs)) throw new Error(`siteSample.date must be a date, got ${JSON.stringify(sample.date)}`);
+    if (Number.isNaN(dateMs)) throw new Error(`${name}.date must be a date, got ${JSON.stringify(sample.date)}`);
     const net = isObject(sample.realPower) ? sample.realPower.net : undefined;
     if (typeof net !== 'number' || !Number.isFinite(net)) {
-        throw new Error(`siteSample.realPower.net must be a number (W), got ${JSON.stringify(net)}`);
+        throw new Error(`${name}.realPower.net must be a number (W), got ${JSON.stringify(net)}`);
     }
     return { dateMs, watts: net };
 }

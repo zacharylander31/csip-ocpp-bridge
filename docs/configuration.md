@@ -28,7 +28,8 @@ The bridge reads one config file at start-up. Start from an example:
 | `csipAusTopic` | string | `<topic>/csipAus` | no | Only if ODE's `publish.mqtt.csipAus` is set to something else. |
 | `username` | string | none | no | Broker login. The password comes from `BRIDGE_MQTT_PASSWORD`. |
 | `commsLostAfterMs` | integer ≥ 2000 | 10000 | no | No valid message for this long = comms lost: the default limit applies. ODE publishes about once a second. |
-| `fallbackImportLimitW` | number ≥ 0 | none | **recommended** | The import limit (W) used on comms loss if the bridge never saw the network's default (e.g. it started during a control). Use the import limit in your connection agreement, the same as ODE's `fixedDefault.importLimitWatts`. Without it, comms loss in that case removes the caps. A warning is logged if it's missing. |
+| `fallbackImportLimitW` | number ≥ 0 | none | **recommended** | The import limit (W) used on comms loss if the bridge never saw the network's default (e.g. it started during a control). Use the import limit in your connection agreement, the same as ODE's `fixedDefault.importLimitWatts`. Without it, comms loss in that case removes the caps. A warning is logged if it's missing. Newer ODE sends its default (`defaultLimits`) in every message, so this is then only used when ODE has no default at all. |
+| `networkLostAfterMs` | integer ≥ 0 | none | no | Newer ODE only (it sends `connected`). ODE has said it can't reach the network for this long = comms lost: the default limit applies. Unset: only logged, and the bridge keeps following ODE's cached schedule, as ODE itself does. Check your network's comms-loss rule before setting it. |
 
 **`"type": "csip"`**: the bridge's built-in CSIP-AUS client. **No TLS or certificates: for the mock server only.** A warning is logged if `url` is plain `http://` to anything but localhost.
 
@@ -45,18 +46,23 @@ The network's limit is for the **whole site**. With a site meter, chargers share
 
 **Without `siteMeter`, chargers share the whole limit and the site goes over it whenever the house draws.** A warning is logged at start-up if `ode-mqtt` has no site meter; leave it out only if the chargers are the only load on the connection.
 
-`"type": "ode-rest"`: read the meter already set up in Open Dynamic Export, from its REST API (`GET <url>/api/coordinator/status`). ODE doesn't publish its meter over MQTT. Any ODE meter works: positive = importing, negative = exporting.
+Both types read the meter already set up in Open Dynamic Export. Any ODE meter works: positive = importing, negative = exporting.
+
+`"type": "ode-mqtt"`: from ODE's `<topic>/meters` MQTT topic, on the `limitSource` broker (so `limitSource.type` must be `ode-mqtt`). **Newer ODE only** (main since Dec 2026, not in v0.20.0). Preferred when your ODE has it: no polling, and no blind spot (below).
+
+`"type": "ode-rest"`: from ODE's REST API (`GET <url>/api/coordinator/status`). Works with any ODE.
 
 | Option | Type | Default | Required | What it does |
 |---|---|---|---|---|
-| `url` | string | — | yes | ODE's address, no path, e.g. `http://open-dynamic-export:3000`. |
-| `pollMs` | integer, 200–10000 | 1000 | no | How often to read it. |
+| `metersTopic` | string | `<limitSource.topic>/meters` | no | `ode-mqtt` only. Only if ODE's `publish.mqtt.meters` is set to something else. |
+| `url` | string | — | `ode-rest` | `ode-rest` only. ODE's address, no path, e.g. `http://open-dynamic-export:3000`. |
+| `pollMs` | integer, 200–10000 | 1000 | no | `ode-rest` only. How often to read it. |
 | `silentAfterMs` | integer ≥ 2000, > `pollMs` | 15000 | no | No **new** sample for this long (ODE down, or its meter dead, so its sample's date stopped changing) = silent: chargers get **0 W** until it's back, and `SITE METER SILENT` is logged. |
 | `chargerIdleAfterMs` | integer ≥ 1000 | 15000 | no | A charger that hasn't reported power for this long counts as drawing 0 W. **Must be longer than the time between the charger's power reports**, or a charging car looks like house load and the charger gets throttled. The bridge asks chargers to report every 5 s, but some refuse: see [install.md](install.md#site-meter). |
 
 **Why 0 W when the meter is silent:** the house could be using anything, and 0 W is the only share that can't put the site over the limit. The cost is that charging pauses whenever ODE is down or restarting. With ODE down the limit goes quiet too, so the default limit applies after `limitSource.commsLostAfterMs` (10 s) and chargers get 0 W after `silentAfterMs` (15 s). Charging resumes by itself.
 
-**A blind spot:** ODE's `"mqtt"` meter type stamps a new date on its last message every time it's read, so the bridge can't tell when *that* meter has died. ODE's `sunspec`, `sma` and `powerwall2` meters don't have this problem.
+**A blind spot (`ode-rest`):** ODE's `"mqtt"` meter type stamps a new date on its last message every time it's read, so the bridge can't tell when *that* meter has died. ODE's `sunspec`, `sma` and `powerwall2` meters don't have this problem, and newer ODE's meters topic (`ode-mqtt`) keeps the real time.
 
 ### `ocpp`: the server chargers connect to
 

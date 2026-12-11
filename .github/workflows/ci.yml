@@ -52,6 +52,9 @@ jobs:
       - name: site-meter-demo (main.ts with ODE's meter, house load, meter silent)
         run: npm run site-meter-demo
         timeout-minutes: 4
+      - name: site-meter-mqtt-demo (same, with newer ODE's meters topic)
+        run: npm run site-meter-mqtt-demo
+        timeout-minutes: 4
       - name: unplug-demo (a car leaving counts as 0 W, no overshoot when one arrives)
         run: npm run unplug-demo
         timeout-minutes: 3

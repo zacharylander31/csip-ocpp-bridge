@@ -20,6 +20,10 @@
 //   CP2 goes offline             its draw looks like house -> CP1 1600
 // Checks each step, how fast the meter's silence is noticed, and that the site
 // is only over the limit for a moment after something changes.
+//
+// `-- --meter mqtt` (`npm run site-meter-mqtt-demo`, ports 8152 / 9071): the
+// same with newer ODE's meters topic instead of its REST API ("ODE's API
+// fails" becomes "ODE stops publishing meters").
 // Exits non-zero on failure.
 
 import { spawn } from 'node:child_process';
@@ -30,11 +34,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Aedes } from 'aedes';
 import { SimCharger } from './chargerSim.js';
-import { parseOdeStatus } from './odeSiteMeter.js';
+import { OdeMqttSiteMeter, parseOdeStatus } from './odeSiteMeter.js';
 
-const MQTT_PORT = 8150;
-const ODE_PORT = 8151;
-const OCPP_PORT = 9070;
+const VIA_MQTT = process.argv.includes('mqtt');
+const MQTT_PORT = VIA_MQTT ? 8152 : 8150;
+const ODE_PORT = 8151; // REST only
+const OCPP_PORT = VIA_MQTT ? 9071 : 9070;
 const TOPIC = 'limits';
 const SILENT_AFTER_MS = 6000;
 // Waiting for a change to show on the chargers: the meter's reading (1 s poll
@@ -71,6 +76,18 @@ refused(statusWith({}), 'net is missing');
 refused(statusWith(1000), 'realPower is not an object');
 refused(statusWith({ net: 1000 }, 'yesterday'), 'bad date');
 
+// ---- the meters topic (newer ODE): same rules, without a broker ----
+const mqttMeter = new OdeMqttSiteMeter({ url: 'mqtt://unused', metersTopic: 'm', log: () => {} });
+const metersMsg = (net: unknown, date = '2026-12-11T01:00:00.000Z') =>
+    JSON.stringify({ site: { date, realPower: { type: 'noPhase', net } }, solar: null, load: null });
+mqttMeter.onMessage(metersMsg(1000), 0); // baseline only
+mqttMeter.onMessage(metersMsg(1000), 1000); // same date: nothing new
+mqttMeter.onMessage(JSON.stringify({ site: null, solar: null, load: null }), 1500); // no sample: ignored
+mqttMeter.onMessage(metersMsg('1200', '2026-12-11T01:00:01.000Z'), 1800); // bad: ignored
+mqttMeter.onMessage(metersMsg(1200, '2026-12-11T01:00:02.000Z'), 2000);
+const mr = mqttMeter.readings.map((r) => `${r.watts}@${r.at}`).join();
+if (mr !== '1200@1000') problems.push(`meters topic: expected one reading of 1200 W stamped 1 s early, got [${mr}]`);
+
 // ---- the fake ODE ----
 const aedes = await Aedes.createBroker();
 const mqttServer = net.createServer(aedes.handle);
@@ -82,6 +99,7 @@ const siteW = () => houseW + sims.reduce((sum, s) => sum + s.currentPowerW(), 0)
 
 // What ODE's status API returns. 'no-sample': ODE hasn't read its meter yet.
 // 'frozen': its meter died, so it keeps returning the last sample and date.
+// With --meter mqtt, 'http-500' means ODE publishes no meters at all.
 let meter: 'no-sample' | 'live' | 'frozen' | 'http-500' = 'no-sample';
 let frozenStatus = '';
 const statusNow = () =>
@@ -126,6 +144,17 @@ const publishLimit = () => {
 };
 const limitTimer = setInterval(publishLimit, 1000);
 
+// With --meter mqtt: ODE's meters topic, as often as it reads the meter (here
+// 1 s). A frozen meter is still republished with its old date (ODE publishes
+// a snapshot when the inverters report too).
+const publishMeters = () => {
+    if (meter === 'http-500') return;
+    const site = meter === 'no-sample' ? null : JSON.parse(meter === 'frozen' ? frozenStatus : statusNow()).siteSample;
+    const payload = JSON.stringify({ site, solar: null, load: null });
+    aedes.publish({ cmd: 'publish', topic: `${TOPIC}/meters`, payload: Buffer.from(payload), qos: 0, retain: false, dup: false }, () => {});
+};
+const metersTimer = VIA_MQTT ? setInterval(publishMeters, 1000) : undefined;
+
 // ---- the real program ----
 const dir = mkdtempSync(join(tmpdir(), 'bridge-site-meter-'));
 const configFile = join(dir, 'config.json');
@@ -133,7 +162,9 @@ writeFileSync(
     configFile,
     JSON.stringify({
         limitSource: { type: 'ode-mqtt', url: `mqtt://localhost:${MQTT_PORT}`, topic: TOPIC, fallbackImportLimitW: 1500 },
-        siteMeter: { type: 'ode-rest', url: `http://localhost:${ODE_PORT}`, silentAfterMs: SILENT_AFTER_MS },
+        siteMeter: VIA_MQTT
+            ? { type: 'ode-mqtt', silentAfterMs: SILENT_AFTER_MS }
+            : { type: 'ode-rest', url: `http://localhost:${ODE_PORT}`, silentAfterMs: SILENT_AFTER_MS },
         ocpp: { port: OCPP_PORT },
         // This demo's 1000 W shares are below a real car's 6 A (1380 W).
         chargerDefaults: { minAmpsPerPhase: 0 },
@@ -240,16 +271,16 @@ if (connected) {
     await expectShare(2200, 'meter back');
     if (!output.some((l) => l.includes('site meter back'))) problems.push('no "site meter back" line');
 
-    event("ODE's API fails: HTTP 500");
+    event(VIA_MQTT ? 'ODE stops publishing meters' : "ODE's API fails: HTTP 500");
     meter = 'http-500';
-    await expectShare(0, 'ODE API down');
-    if (!output.some((l) => l.includes('WARN') && l.includes("couldn't read the site meter") && l.includes('HTTP 500'))) {
+    await expectShare(0, VIA_MQTT ? 'no meters messages' : 'ODE API down');
+    if (!VIA_MQTT && !output.some((l) => l.includes('WARN') && l.includes("couldn't read the site meter") && l.includes('HTTP 500'))) {
         problems.push("no warning about not reading the site meter");
     }
 
-    event("ODE's API back");
+    event(VIA_MQTT ? 'meters messages back' : "ODE's API back");
     meter = 'live';
-    await expectShare(2200, 'ODE API back');
+    await expectShare(2200, VIA_MQTT ? 'meters back' : 'ODE API back');
 
     event('control ends: limit 5000 W');
     control = undefined;
@@ -267,6 +298,7 @@ if (connected) {
 // ---- report and clean up ----
 clearInterval(watcher);
 clearInterval(limitTimer);
+clearInterval(metersTimer);
 const reports = output.filter((l) => l.includes('reports power every 5 s')).length;
 if (reports < 2) problems.push(`expected both chargers to accept 5 s power reports, saw ${reports}`);
 for (const o of over) problems.push(`site over the limit: ${o}`);

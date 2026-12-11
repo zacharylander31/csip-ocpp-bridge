@@ -39,6 +39,13 @@ export interface LimitSource {
      */
     readonly commsLostAfterMs?: number;
 
+    /**
+     * Optional. A reason to fail safe even though data is still arriving: the
+     * source says its own upstream is gone (ODE: "I can't reach the network").
+     * Undefined = no reason. The bridge then applies defaultImportLimit().
+     */
+    upstreamLost?(now?: number): string | undefined;
+
     /** The import limit that applies now, from the last good data. No network calls. */
     activeImportLimit(): ActiveLimit;
 
