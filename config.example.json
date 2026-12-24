@@ -41,13 +41,13 @@
     // there's nothing to wire up. Check ODE's meter reads positive when the
     // site imports (ODE's dashboard shows it).
     "siteMeter": {
-        // "ode-rest": ODE's REST API. Not MQTT: ODE doesn't publish its meter there.
-        "type": "ode-rest",
+        // "ode-mqtt": ODE's "<topic>/meters" MQTT topic, on the broker above.
+        // Needs ODE v0.21.0 or newer (docker-compose.yml has v0.23.0). For an
+        // older ODE use its REST API instead:
+        //   "type": "ode-rest", "url": "http://open-dynamic-export:3000"
+        "type": "ode-mqtt"
 
-        // ODE's address. "open-dynamic-export" is its name inside docker-compose.yml.
-        "url": "http://open-dynamic-export:3000"
-
-        // "pollMs": 1000,             // how often to read it
+        // "metersTopic": "limits/meters", // only if ODE's publish.mqtt.meters is set to something else
         // "silentAfterMs": 15000,     // no new reading for this long: chargers get 0 W until it's back
         // "chargerIdleAfterMs": 15000 // a charger silent this long counts as 0 W. Must be longer than the time between its power reports
     },

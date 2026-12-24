@@ -125,7 +125,7 @@ const odeApi = http.createServer((req, res) => {
         meter === 'no-sample' ? JSON.stringify({ running: true, siteSample: null }) : meter === 'frozen' ? frozenStatus : statusNow();
     res.writeHead(200, { 'content-type': 'application/json' }).end(body);
 });
-await new Promise<void>((r) => odeApi.listen(ODE_PORT, r));
+if (!VIA_MQTT) await new Promise<void>((r) => odeApi.listen(ODE_PORT, r));
 
 // ODE's limit, about once a second (format: plans/notes/tab-a.md).
 let limitW = 5000;

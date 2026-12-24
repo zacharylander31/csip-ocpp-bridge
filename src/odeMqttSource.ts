@@ -21,7 +21,7 @@
 // from the default, so we couldn't do the fail-safe. This one has the
 // schedules, which tell us whether a control is active.
 //
-// Newer ODE (main since Dec 2026, PR #148, asked for in issue #146) also sends
+// Newer ODE (v0.21.0 on: PR #148, asked for in issue #146) also sends
 //   "connected": true,                 // false: ODE can't reach the network
 //   "defaultLimits": { "source": "defaultDerControl", "opModImpLimW": 0, ... }
 // `defaultLimits` is the default before ramping, sent even during a control;

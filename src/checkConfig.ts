@@ -104,7 +104,7 @@ check(
 const netLost = parseConfig({ ...minimal, limitSource: { ...odeSource, networkLostAfterMs: 60_000 } }, 'test', {}).limitSource;
 check(netLost.type === 'ode-mqtt' && netLost.networkLostAfterMs === 60_000, 'limitSource.networkLostAfterMs accepted');
 check(hasError({ ...minimal, limitSource: { ...odeSource, networkLostAfterMs: -1 } }, 'networkLostAfterMs'), 'negative networkLostAfterMs rejected');
-check(example.siteMeter?.type === 'ode-rest', 'example: site meter from ODE');
+check(example.siteMeter?.type === 'ode-mqtt' && example.siteMeter.metersTopic === 'limits/meters', 'example: site meter from ODE over MQTT');
 const noMeter = parseConfig({ limitSource: odeSource, chargers: [{ id: 'CP1' }] }, 'test', {});
 check(noMeter.siteMeter === undefined && noMeter.warnings.some((w) => w.includes('siteMeter is not set')), 'ode-mqtt without a site meter warns');
 check(!csip.warnings.some((w) => w.includes('siteMeter')), 'csip (mock server) without a site meter: no warning');

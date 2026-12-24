@@ -49,7 +49,7 @@ services:
     # From ODE's own docker-compose.yml (github.com/longzheng/open-dynamic-export),
     # pinned to the version the bridge was checked against.
     open-dynamic-export:
-        image: longzhengau/open-dynamic-export:v0.20.0
+        image: longzhengau/open-dynamic-export:v0.23.0
         restart: unless-stopped
         depends_on:
             - mosquitto

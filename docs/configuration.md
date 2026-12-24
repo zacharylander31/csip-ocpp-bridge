@@ -28,8 +28,8 @@ The bridge reads one config file at start-up. Start from an example:
 | `csipAusTopic` | string | `<topic>/csipAus` | no | Only if ODE's `publish.mqtt.csipAus` is set to something else. |
 | `username` | string | none | no | Broker login. The password comes from `BRIDGE_MQTT_PASSWORD`. |
 | `commsLostAfterMs` | integer ≥ 2000 | 10000 | no | No valid message for this long = comms lost: the default limit applies. ODE publishes about once a second. |
-| `fallbackImportLimitW` | number ≥ 0 | none | **recommended** | The import limit (W) used on comms loss if the bridge never saw the network's default (e.g. it started during a control). Use the import limit in your connection agreement, the same as ODE's `fixedDefault.importLimitWatts`. Without it, comms loss in that case removes the caps. A warning is logged if it's missing. Newer ODE sends its default (`defaultLimits`) in every message, so this is then only used when ODE has no default at all. |
-| `networkLostAfterMs` | integer ≥ 0 | none | no | Newer ODE only (it sends `connected`). ODE has said it can't reach the network for this long = comms lost: the default limit applies. Unset: only logged, and the bridge keeps following ODE's cached schedule, as ODE itself does. Check your network's comms-loss rule before setting it. |
+| `fallbackImportLimitW` | number ≥ 0 | none | **recommended** | The import limit (W) used on comms loss if the bridge never saw the network's default (e.g. it started during a control). Use the import limit in your connection agreement, the same as ODE's `fixedDefault.importLimitWatts`. Without it, comms loss in that case removes the caps. A warning is logged if it's missing. ODE v0.21.0 or newer sends its default (`defaultLimits`) in every message, so this is then only used when ODE has no default at all. |
+| `networkLostAfterMs` | integer ≥ 0 | none | no | ODE v0.21.0 or newer only (it sends `connected`). ODE has said it can't reach the network for this long = comms lost: the default limit applies. Unset: only logged, and the bridge keeps following ODE's cached schedule, as ODE itself does. Check your network's comms-loss rule before setting it. |
 
 **`"type": "csip"`**: the bridge's built-in CSIP-AUS client. **No TLS or certificates: for the mock server only.** A warning is logged if `url` is plain `http://` to anything but localhost.
 
@@ -48,7 +48,7 @@ The network's limit is for the **whole site**. With a site meter, chargers share
 
 Both types read the meter already set up in Open Dynamic Export. Any ODE meter works: positive = importing, negative = exporting.
 
-`"type": "ode-mqtt"`: from ODE's `<topic>/meters` MQTT topic, on the `limitSource` broker (so `limitSource.type` must be `ode-mqtt`). **Newer ODE only** (main since Dec 2026, not in v0.20.0). Preferred when your ODE has it: no polling, and no blind spot (below).
+`"type": "ode-mqtt"`: from ODE's `<topic>/meters` MQTT topic, on the `limitSource` broker (so `limitSource.type` must be `ode-mqtt`). **Needs ODE v0.21.0 or newer.** Preferred when your ODE has it: no polling, and no blind spot (below).
 
 `"type": "ode-rest"`: from ODE's REST API (`GET <url>/api/coordinator/status`). Works with any ODE.
 

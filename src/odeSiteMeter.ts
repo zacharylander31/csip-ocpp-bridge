@@ -1,7 +1,7 @@
 // Site meter: what Open Dynamic Export's meter reads. Two ways in:
 //  - OdeSiteMeter: ODE's REST API. Works with any ODE.
 //  - OdeMqttSiteMeter: ODE's `<topic>/meters` MQTT topic. Newer ODE only
-//    (main since Dec 2026, PR #148, asked for in issue #146).
+//    (v0.21.0 on: PR #148, asked for in issue #146).
 //
 // ODE already reads the site's meter to control solar export, and the
 // installer has set that meter up in ODE's config. GET

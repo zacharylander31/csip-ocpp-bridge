@@ -6,15 +6,17 @@
 // Two ways to run it:
 //   --ode-dir <path>  everything as processes on this machine (ports 8130-8132,
 //                     9050): an in-process MQTT broker, ODE from a source
-//                     checkout (pnpm install already run; v0.20.0 is what
-//                     docker-compose.yml pins), and `src/main.ts`.
+//                     checkout (`pnpm install` and `pnpm run routes:generate`
+//                     already run; v0.23.0 is what docker-compose.yml pins),
+//                     and `src/main.ts`. `--meter rest` reads ODE's meter
+//                     from its REST API instead of its MQTT meters topic.
 //   --compose         ODE, mosquitto and the bridge are already running from
 //                     docker-compose.yml + ci/docker-compose.ci.yml (CI). This
 //                     script only plays the network, the solar inverter and
 //                     meter (over MQTT) and the charger, and checks the result.
 //
 // Checks: with the fake meter telling ODE the house uses 500 W, and the bridge
-// reading that back from ODE's REST API, the charger gets the network's
+// reading that back from ODE, the charger gets the network's
 // default (5 kW) minus the house, drops to 3 kW minus the house during a
 // control the network adds while everything is running, and goes back when
 // it ends; ODE registers with the mock server and posts telemetry to it.
@@ -34,11 +36,18 @@ const { values: args } = parseArgs({
     options: {
         'ode-dir': { type: 'string' },
         compose: { type: 'boolean', default: false },
+        // --ode-dir only (--compose uses ci/bridge.config.json): how the bridge
+        // reads ODE's site meter. mqtt needs ODE v0.21.0 or newer.
+        meter: { type: 'string', default: 'mqtt' },
     },
 });
 const odeDir = args['ode-dir'];
 if (!odeDir === !args.compose) {
     console.error('usage: npm run ode-live -- --ode-dir <path to an ODE checkout>   or   --compose');
+    process.exit(2);
+}
+if (args.meter !== 'rest' && args.meter !== 'mqtt') {
+    console.error(`--meter must be rest or mqtt, got ${args.meter}`);
     process.exit(2);
 }
 
@@ -58,11 +67,16 @@ const CHARGER_CONTROL_W = CONTROL_W - HOUSE_W;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const problems: string[] = [];
 const children: ChildProcess[] = [];
+let childDied = false; // ODE or the bridge exited by itself: nothing left to wait for
 const dir = mkdtempSync(join(tmpdir(), 'bridge-ode-live-'));
 
 async function waitFor(what: string, timeoutMs: number, test: () => boolean): Promise<boolean> {
     for (const end = Date.now() + timeoutMs; Date.now() < end; ) {
         if (test()) return true;
+        if (childDied) {
+            problems.push(`gave up waiting for ${what}: a process exited`);
+            return false;
+        }
         await sleep(250);
     }
     problems.push(`timed out after ${timeoutMs / 1000} s waiting for ${what}`);
@@ -110,7 +124,7 @@ if (odeDir) {
     copyFileSync('test-certs/ode-device.cert.pem', join(odeConfig, 'cert.pem'));
     copyFileSync('test-certs/ode-device.key.pem', join(odeConfig, 'key.pem'));
     writeFileSync(join(odeConfig, 'config.json'), JSON.stringify(odeConfigFor(`https://localhost:${CSIP_PORT}`, MQTT_URL), null, 4));
-    startProcess('ode', process.execPath, [join(resolve(odeDir), 'node_modules/tsx/dist/cli.mjs'), 'src/app.ts'], {
+    startProcess('ode', process.execPath, [join(resolve(odeDir), 'node_modules/tsx/dist/cli.mjs'), '--tsconfig', 'tsconfig.server.json', 'src/app.ts'], {
         cwd: resolve(odeDir),
         // Only what ODE needs: on bad settings it logs its whole environment.
         env: {
@@ -131,7 +145,7 @@ if (odeDir) {
         JSON.stringify(
             {
                 limitSource: { type: 'ode-mqtt', url: MQTT_URL, topic: 'limits', fallbackImportLimitW: 1500 },
-                siteMeter: { type: 'ode-rest', url: `http://localhost:${local.odePort}` },
+                siteMeter: args.meter === 'mqtt' ? { type: 'ode-mqtt' } : { type: 'ode-rest', url: `http://localhost:${local.odePort}` },
                 ocpp: { port: local.ocppPort },
                 chargers: [{ id: 'CP1' }],
                 log: { level: 'info', format: 'text' },
@@ -256,7 +270,9 @@ function startProcess(name: string, cmd: string, argv: string[], opts: { cwd?: s
         }
     }
     child.on('exit', (code, signal) => {
-        if (!signal && code !== null) problems.push(`${name} exited early with code ${code} (log: ${join(dir, `${name}.log`)})`);
+        if (signal || code === null) return; // we killed it
+        childDied = true;
+        problems.push(`${name} exited early with code ${code} (log: ${join(dir, `${name}.log`)})`);
     });
     children.push(child);
 }
