@@ -37,6 +37,7 @@ export type LimitSourceConfig =
           password?: string; // from the environment, never the file
           commsLostAfterMs?: number;
           fallbackImportLimitW?: number;
+          networkLostAfterMs?: number; // newer ODE only; unset = only log ODE losing the network
       }
     | {
           type: 'csip';
@@ -44,13 +45,21 @@ export type LimitSourceConfig =
           pen?: string;
       };
 
-export interface SiteMeterConfig {
-    type: 'ode-rest';
-    url: string; // ODE's address; the bridge reads <url>/api/coordinator/status
-    pollMs: number;
+export type SiteMeterConfig = (
+    | {
+          type: 'ode-rest';
+          url: string; // ODE's address; the bridge reads <url>/api/coordinator/status
+          pollMs: number;
+      }
+    | {
+          // Newer ODE only: its `<topic>/meters` MQTT topic, on limitSource's broker.
+          type: 'ode-mqtt';
+          metersTopic: string;
+      }
+) & {
     silentAfterMs: number; // no new reading for this long -> chargers get 0 W
     chargerIdleAfterMs: number; // a charger silent this long counts as 0 W in the house load
-}
+};
 
 export interface ChargerEntry {
     id: string;
@@ -290,7 +299,7 @@ export function parseConfig(raw: unknown, file = 'config', env: NodeJS.ProcessEn
         const type = (root.limitSource as { type?: unknown } | null)?.type;
         if (type === 'ode-mqtt') {
             const p = 'limitSource';
-            const o = c.object(root.limitSource, p, ['type', 'url', 'topic', 'csipAusTopic', 'username', 'password', 'commsLostAfterMs', 'fallbackImportLimitW']) ?? {};
+            const o = c.object(root.limitSource, p, ['type', 'url', 'topic', 'csipAusTopic', 'username', 'password', 'commsLostAfterMs', 'fallbackImportLimitW', 'networkLostAfterMs']) ?? {};
             if (o.password !== undefined) {
                 c.problems.push(`${p}.password must not be in the config file: set the ${MQTT_PASSWORD_ENV} environment variable instead`);
             }
@@ -303,6 +312,7 @@ export function parseConfig(raw: unknown, file = 'config', env: NodeJS.ProcessEn
                 password: env[MQTT_PASSWORD_ENV] || undefined,
                 commsLostAfterMs: c.number(o, p, 'commsLostAfterMs', { min: 2000, integer: true }),
                 fallbackImportLimitW: c.number(o, p, 'fallbackImportLimitW', { min: 0 }),
+                networkLostAfterMs: c.number(o, p, 'networkLostAfterMs', { min: 0, integer: true }),
             };
             if (limitSource.fallbackImportLimitW === undefined && o.fallbackImportLimitW === undefined) {
                 warnings.push(
@@ -334,18 +344,40 @@ export function parseConfig(raw: unknown, file = 'config', env: NodeJS.ProcessEn
     let siteMeter: SiteMeterConfig | undefined;
     if (root.siteMeter !== undefined) {
         const p = 'siteMeter';
-        const o = c.object(root.siteMeter, p, ['type', 'url', 'pollMs', 'silentAfterMs', 'chargerIdleAfterMs']) ?? {};
-        if (o.type !== 'ode-rest') c.problems.push(`siteMeter.type must be "ode-rest" (Open Dynamic Export's REST API), got ${show(o.type)}`);
-        const pollMs = c.number(o, p, 'pollMs', { min: 200, max: 10_000, integer: true }) ?? 1000;
-        const silentAfterMs = c.number(o, p, 'silentAfterMs', { min: 2000, integer: true }) ?? 15_000;
-        if (silentAfterMs <= pollMs) c.problems.push(`siteMeter.silentAfterMs (${silentAfterMs}) must be longer than siteMeter.pollMs (${pollMs}), or the meter always counts as silent`);
-        siteMeter = {
-            type: 'ode-rest',
-            url: c.string(o, p, 'url', true, /^https?:\/\/[^/\s]+\/?$/, 'must be ODE\'s address like "http://open-dynamic-export:3000", with no path'),
-            pollMs,
-            silentAfterMs,
+        const type = (root.siteMeter as { type?: unknown } | null)?.type;
+        const common = (o: Record<string, unknown>) => ({
+            silentAfterMs: c.number(o, p, 'silentAfterMs', { min: 2000, integer: true }) ?? 15_000,
             chargerIdleAfterMs: c.number(o, p, 'chargerIdleAfterMs', { min: 1000, integer: true }) ?? 15_000,
-        };
+        });
+        if (type === 'ode-rest') {
+            const o = c.object(root.siteMeter, p, ['type', 'url', 'pollMs', 'silentAfterMs', 'chargerIdleAfterMs']) ?? {};
+            const pollMs = c.number(o, p, 'pollMs', { min: 200, max: 10_000, integer: true }) ?? 1000;
+            siteMeter = {
+                type,
+                url: c.string(o, p, 'url', true, /^https?:\/\/[^/\s]+\/?$/, 'must be ODE\'s address like "http://open-dynamic-export:3000", with no path'),
+                pollMs,
+                ...common(o),
+            };
+            if (siteMeter.silentAfterMs <= pollMs) c.problems.push(`siteMeter.silentAfterMs (${siteMeter.silentAfterMs}) must be longer than siteMeter.pollMs (${pollMs}), or the meter always counts as silent`);
+        } else if (type === 'ode-mqtt') {
+            const o = c.object(root.siteMeter, p, ['type', 'metersTopic', 'silentAfterMs', 'chargerIdleAfterMs']) ?? {};
+            if (limitSource && limitSource.type !== 'ode-mqtt') {
+                c.problems.push('siteMeter.type "ode-mqtt" uses limitSource\'s MQTT broker, so limitSource.type must be "ode-mqtt" too');
+            }
+            const topic = limitSource?.type === 'ode-mqtt' ? limitSource.topic : '';
+            siteMeter = {
+                type,
+                metersTopic: c.string(o, p, 'metersTopic', false) ?? `${topic}/meters`,
+                ...common(o),
+            };
+        } else if (typeof root.siteMeter !== 'object' || root.siteMeter === null || Array.isArray(root.siteMeter)) {
+            c.object(root.siteMeter, p, []); // reports "must be an object"
+        } else {
+            c.problems.push(
+                'siteMeter.type must be "ode-mqtt" (Open Dynamic Export\'s meters topic, newer ODE) or "ode-rest" ' +
+                    `(ODE's REST API, any ODE), got ${show(type)}`,
+            );
+        }
     } else if (limitSource?.type === 'ode-mqtt') {
         warnings.push(
             'siteMeter is not set, so the chargers share the WHOLE site limit with nothing left for the house: the site goes over ' +

@@ -1,6 +1,6 @@
 # Install guide
 
-> **Status: v0.1, not tagged yet.** The full Docker Compose stack (bridge + mosquitto + the real ODE `v0.20.0` image) passes in CI against a mock CSIP-AUS server and a simulated charger. It has **not** run against a real network's server or a real charger, and the arm64 (Raspberry Pi) image hasn't been built or tested. Treat a real install as a trial and watch it.
+> **Status: v0.1, first release.** The full Docker Compose stack (bridge + mosquitto + the real ODE `v0.23.0` image) passes in CI against a mock CSIP-AUS server and a simulated charger. It has **not** run against a real network's server or a real charger, and the arm64 (Raspberry Pi) image hasn't been built or tested. Treat a real install as a trial and watch it.
 
 ## Run the demos (no hardware)
 
@@ -47,7 +47,7 @@ The mock serves a 5 kW default, then a 3 kW control from 10 s to 40 s after it s
 
 | Service | What it is | Port on the box |
 |---|---|---|
-| `open-dynamic-export` | ODE `v0.20.0` (`longzhengau/open-dynamic-export`): talks CSIP-AUS to the network, publishes the limit over MQTT | 3000 (ODE dashboard) |
+| `open-dynamic-export` | ODE `v0.23.0` (`longzhengau/open-dynamic-export`): talks CSIP-AUS to the network, publishes the limit over MQTT | 3000 (ODE dashboard) |
 | `mosquitto` | MQTT broker between ODE and the bridge (`eclipse-mosquitto:2.0.22`) | none: only reachable by the other two containers |
 | `bridge` | This project, built from the [`Dockerfile`](../Dockerfile) | 9000 (OCPP, for the chargers) |
 
@@ -139,7 +139,7 @@ docker compose logs -f bridge
 Log lines to look for, in order:
 
 ```
-INFO  [main] starting: limits from ode-mqtt (mqtt://mosquitto:1883), site meter from ode-rest (http://open-dynamic-export:3000), 1 charger(s): CP1 (W, 1-phase, 230 V nominal / 253 V max, min 6 A, password from BRIDGE_CP1_PASSWORD)
+INFO  [main] starting: limits from ode-mqtt (mqtt://mosquitto:1883), site meter from ode-mqtt (limits/meters), 1 charger(s): CP1 (W, 1-phase, 230 V nominal / 253 V max, min 6 A, password from BRIDGE_CP1_PASSWORD)
 INFO  [ocpp] listening on ws://localhost:9000
 INFO  [ode-mqtt] connected to mqtt://mosquitto:1883, subscribing to limits/csipAus
 INFO  [main] running
@@ -161,6 +161,7 @@ Each line has a UTC timestamp, a level and a component (`main`, `bridge`, `ocpp`
 | What fails | What the bridge does |
 |---|---|
 | **ODE or the broker goes silent** (no valid message for `limitSource.commsLostAfterMs`, default 10 s) | Logs `COMMS LOST` and applies the **default** limit: the network's default control as last seen from ODE, else `fallbackImportLimitW`. If neither is known, caps are removed, which is why setting `fallbackImportLimitW` matters. When messages come back, it follows ODE again. Note: ODE keeps following its cached schedule when *it* loses the network, so "silent" means ODE or the broker is down, not the network. |
+| **ODE loses the network** (ODE v0.21.0 or newer: it sends `connected: false`) | Logs it and keeps following ODE's cached schedule, as ODE does. With `limitSource.networkLostAfterMs` set, applies the **default** limit once ODE has been off the network that long (`COMMS LOST: ODE has not reached the network...`). |
 | **The site meter goes silent** (no new sample from ODE for `siteMeter.silentAfterMs`, default 15 s: ODE down, or its meter dead) | Logs `SITE METER SILENT` and gives the chargers **0 W**: the house could be using anything, and 0 W is the only share that can't break the limit. Charging resumes by itself when readings come back. So restarting ODE pauses charging if it takes longer than that. |
 | **A bad MQTT message** | Ignored; it never changes the limit, and doesn't count as "still alive". Logged at most once per 30 s. |
 | **A charger disconnects** | Its share is still reserved (the site limit is split over every configured charger). When it reconnects, the bridge re-sends its cap before counting it as compliant. Logs `couldn't update CP1 ... offline` (folded to once a minute) meanwhile. If it's still drawing, that draw counts as house load, so the other chargers get less: the safe side. |

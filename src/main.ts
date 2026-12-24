@@ -27,7 +27,7 @@ import { Manager } from './csms.js';
 import type { LimitSource } from './limitSource.js';
 import { configureLogging, createLogger, logFn } from './log.js';
 import { OdeMqttSource } from './odeMqttSource.js';
-import { OdeSiteMeter } from './odeSiteMeter.js';
+import { OdeMqttSiteMeter, OdeSiteMeter } from './odeSiteMeter.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 // How often to ask chargers to report power when there's a site meter. Keep
@@ -65,7 +65,7 @@ if (args.check) {
 
 log.info(
     `starting: limits from ${config.limitSource.type} (${config.limitSource.url}), ` +
-        `site meter ${config.siteMeter ? `from ${config.siteMeter.type} (${config.siteMeter.url})` : 'none'}, ` +
+        `site meter ${describeSiteMeter(config)}, ` +
         `${config.chargers.length} charger(s): ${config.chargers.map((c) => describeCharger(c)).join('; ')}`,
 );
 
@@ -87,7 +87,7 @@ const manager = new Manager(ocppLog, {
 const chargers = config.chargers.map((c) => manager.expect(c.id));
 
 const source = makeSource(config);
-const siteMeter = config.siteMeter && new OdeSiteMeter({ url: config.siteMeter.url, pollMs: config.siteMeter.pollMs, log: logFn('site-meter') });
+const siteMeter = makeSiteMeter(config);
 const bridge = new Bridge(source, chargers, {
     siteMeter,
     chargerIdleAfterMs: config.siteMeter?.chargerIdleAfterMs,
@@ -155,8 +155,25 @@ function makeSource(cfg: Config): LimitSource {
         password: s.password,
         commsLostAfterMs: s.commsLostAfterMs,
         fallbackImportLimitW: s.fallbackImportLimitW,
+        networkLostAfterMs: s.networkLostAfterMs,
         log: logFn('ode-mqtt'),
     });
+}
+
+function makeSiteMeter(cfg: Config): OdeSiteMeter | OdeMqttSiteMeter | undefined {
+    const m = cfg.siteMeter;
+    const log = logFn('site-meter');
+    if (!m) return undefined;
+    if (m.type === 'ode-rest') return new OdeSiteMeter({ url: m.url, pollMs: m.pollMs, log });
+    // config.ts only allows ode-mqtt with an ode-mqtt limit source: same broker.
+    const s = cfg.limitSource as Extract<Config['limitSource'], { type: 'ode-mqtt' }>;
+    return new OdeMqttSiteMeter({ url: s.url, metersTopic: m.metersTopic, username: s.username, password: s.password, log });
+}
+
+function describeSiteMeter(cfg: Config): string {
+    const m = cfg.siteMeter;
+    if (!m) return 'none';
+    return m.type === 'ode-rest' ? `from ode-rest (${m.url})` : `from ode-mqtt (${m.metersTopic})`;
 }
 
 function describeCharger(c: Config['chargers'][number]): string {

@@ -56,7 +56,7 @@ Every other demo and what it proves: [docs/testing.md](docs/testing.md). Running
 
 Proven by automated checks that run in CI on every push, all against **simulated** chargers and a **mock** CSIP-AUS server:
 
-- **With the real Open Dynamic Export.** `docker compose up` runs the bridge, mosquitto and the real ODE `v0.20.0` image; ODE talks HTTPS with certificates to the mock network, and with a 500 W house load the charger follows 4500 → 2500 → 4500 W (a 5 kW default and a 3 kW control, minus the house).
+- **With the real Open Dynamic Export.** `docker compose up` runs the bridge, mosquitto and the real ODE `v0.23.0` image; ODE talks HTTPS with certificates to the mock network, and with a 500 W house load the charger follows 4500 → 2500 → 4500 W (a 5 kW default and a 3 kW control, minus the house).
 - **Site meter:** the bridge reads the meter already set up in ODE, so chargers get `limit − house load`, and more when solar is exporting. If the meter goes silent for 15 s, chargers get 0 W until it's back.
 - **OCPP 1.6J and 2.0.1** chargers on the same bridge; caps in watts or amps; single or three phase; below ~6 A per phase the charger is paused instead of given a current the car can't use. Amps are worked out at 253 V, so a high supply voltage can't push the real draw over the share.
 - **Several chargers** share what's left of the site limit equally.
@@ -74,8 +74,8 @@ Being honest about the limits:
 - **Not tested with a real charger.** Every charger so far is our simulator. Real firmware will have quirks.
 - **No TLS between charger and bridge** (OCPP Security Profile 2). Passwords cross the local network in plain text, and a charger without a password can be impersonated by a device that knows its id.
 - **No V2G.** One-way chargers only.
-- **ODE ramps import limits slowly.** ODE ramps every limit change at the network's `setGradW` × the *solar inverter's* nameplate. With SA Power Networks' setting and a 5 kW inverter, 5 kW → 3 kW takes about 2.5 minutes, so a short control barely moves the charger. We think that ramp shouldn't apply to an EV import limit and have raised it with ODE ([#146](https://github.com/longzheng/open-dynamic-export/issues/146)).
-- **ODE doesn't fail safe on its own** when it loses the network: it keeps following its cached schedule. The bridge's fail-safe only covers ODE going silent.
+- **Limit changes ramp, slowly.** ODE ramps every limit change at the network's `setGradW` × the *solar inverter's* nameplate. With SA Power Networks' setting and a 5 kW inverter, 5 kW → 3 kW takes about 2.5 minutes. That's required: CSIP-AUS ramp rates apply to import limits too, and the certification test (ALL-28) checks it ([#146](https://github.com/longzheng/open-dynamic-export/issues/146)).
+- **When ODE loses the network**, it keeps following its cached schedule. With ODE v0.21.0 or newer the bridge sees this and logs it; set `limitSource.networkLostAfterMs` to apply the default after a while instead. Which is right depends on each network's comms-loss rule, which we haven't checked.
 - **The site meter is untested on real hardware.** It works through ODE with simulated meters and chargers. It needs each charger to report power every few seconds: the bridge asks, but a charger that refuses gets throttled, because its draw looks like house load ([install guide](docs/install.md#site-meter)). There's no site meter without ODE (reading SunSpec/Modbus directly).
 - **arm64 (Raspberry Pi) image** not built or tested yet; CI only covers amd64.
 - **Single site.** One bridge manages one site. A paused charger's share isn't given to the others.
